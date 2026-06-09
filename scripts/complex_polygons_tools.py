@@ -32,9 +32,9 @@ from h3d_utilites.scripts.h3d_utils import (
 from h3d_utilites.scripts.h3d_debug import (
     execution_time,
     h3dd,
-    # prints,
-    # fn_in,
-    # fn_out,
+    prints,
+    fn_in,
+    fn_out,
     )
 
 
@@ -58,7 +58,7 @@ class ComplexMesh:
     def __init__(self, mesh: Mesh):
         self.mesh = mesh
 
-        self.original_info: VertexWpos = ComplexMesh.build_vertices_info(self.mesh)
+        self.original_info: VertexWpos = ComplexMesh.build_vertex_wpos(self.mesh)
         self.shadow_info: VertexWpos = dict()
         self.complex_edges: list[MeshEdge] = []
         self.complex_polygons: list[MeshPolygon] = []
@@ -67,6 +67,7 @@ class ComplexMesh:
 
     @execution_time
     def update_complex_polygons(self):
+        fn_in()
         self.update_complex_edges()
 
         complex_polygons: set[MeshPolygon] = set()
@@ -77,6 +78,7 @@ class ComplexMesh:
             complex_polygons.update(polygons)
 
         self.complex_polygons = list(complex_polygons)
+        fn_out()
 
     def update_complex_edges(self):
         geometry = self.mesh.geometry
@@ -231,6 +233,7 @@ class ComplexMesh:
 
     @execution_time
     def get_shadow_dist_pairs(self, polygon: MeshPolygon) -> tuple[list[VertexPair], VertexWpos, Item]:
+        fn_in()
         tmp_loc = self.create_aligned_loc(POLYGON_SEL, (polygon,))
 
         drop_selection(ITEM_SEL)
@@ -253,51 +256,50 @@ class ComplexMesh:
 
         lx.eval('layer.unmergeMeshes')
 
-        bb_areas: dict[Item, float] = dict()
-        loc_children: list[Item] = tmp_loc.children()
-        if not loc_children:
-            raise ValueError('Error creating tmp mesh')
-
-        shadow_info: VertexWpos = dict()
-        for mesh in loc_children:
-            geometry = mesh.geometry
-            if not geometry:
-                raise ValueError('Mesh item contains no geometry')
-
-            if not isinstance(mesh, Mesh):
-                raise ValueError('Locator child item is not a mesh')
-            shadow_info.update(ComplexMesh.build_vertices_info(mesh))
-
-            bb_areas[mesh] = self.get_bb_area((geometry.boundingBox))
-
+        shadow_wpos: VertexWpos = dict()
+        bb_areas = {mesh: self.process_mesh(mesh, shadow_wpos) for mesh in tmp_loc.childrenByType(c.MESH_TYPE)}
         bb_areas_sorted = sorted(list(bb_areas.items()), key=lambda x: x[1], reverse=True)
-
-        # bb_areas_sorted[0][0].select(replace=True)
-        # lx.eval('item.editorColor red')
 
         boundary_loop_mesh = bb_areas_sorted[0][0]
         internal_loop_shadow_meshes = [bb_area[0] for bb_area in bb_areas_sorted[1:]]
 
-        shadow_pairs_dist: dict[VertexPair, float] = dict()
-        for loop_shadow_mesh in internal_loop_shadow_meshes:
-            for internal_shadow_vertex in loop_shadow_mesh.geometry.vertices:
-                for boundary_shadow_vertex in boundary_loop_mesh.geometry.vertices:
-                    pos_shadow_boundary = shadow_info[boundary_shadow_vertex]
-                    pos_shadow_internal = shadow_info[internal_shadow_vertex]
-                    distance = pos_shadow_boundary.distanceBetweenPoints(pos_shadow_internal)
-
-                    shadow_pairs_dist[(boundary_shadow_vertex, internal_shadow_vertex)] = distance
+        shadow_pairs_dist = {
+            (v_internal, v_boundary): shadow_wpos[v_boundary].distanceBetweenPoints(shadow_wpos[v_internal])
+            for loop_shadow_mesh in internal_loop_shadow_meshes
+            for v_internal in loop_shadow_mesh.geometry.vertices
+            for v_boundary in boundary_loop_mesh.geometry.vertices
+            }
 
         shadow_pairs_dist_sorted = sorted(list(shadow_pairs_dist.items()), key=lambda x: x[1])
         shadow_pairs = [vertex_pair[0] for vertex_pair in shadow_pairs_dist_sorted]
 
-        return shadow_pairs, shadow_info, tmp_loc
+        fn_out()
+        return shadow_pairs, shadow_wpos, tmp_loc
+
+    @execution_time
+    def process_mesh(self, mesh: Item, vertex_wpos_to_update: VertexWpos) -> float:
+        fn_in()
+        prints(mesh)
+        geometry = mesh.geometry
+        if not geometry:
+            raise ValueError('Mesh item contains no geometry')
+
+        if not isinstance(mesh, Mesh):
+            raise ValueError('Locator child item is not a mesh')
+        vertex_wpos_to_update.update(ComplexMesh.build_vertex_wpos(mesh))
+
+        fn_out()
+        return self.get_bb_area((geometry.boundingBox))
 
     @staticmethod
-    def build_vertices_info(mesh: Mesh) -> VertexWpos:
+    @execution_time
+    def build_vertex_wpos(mesh: Mesh) -> VertexWpos:
         VERTEX_LOC_NAME = 'vertex loc'
         PROBE_LOC_NAME = 'vertex loc'
         CMGEOMETRYCONSTRAINT_CHANNEL = 'indexA'
+
+        fn_in()
+        prints(mesh)
 
         vertex_loc: Item = modo.Scene().addItem(itype=c.LOCATOR_TYPE, name=VERTEX_LOC_NAME)
         if not vertex_loc:
@@ -321,20 +323,22 @@ class ComplexMesh:
         if not vertices:
             raise ValueError(f'Mesh <{mesh.name}> has no vertices')
 
-        vertices_typed = [vertex for vertex in vertices if isinstance(vertex, MeshVertex)]
-
-        vertices_info: VertexWpos = dict()
-        for vertex in vertices_typed:
+        prints('Building vertex world positions...')
+        vertex_wpos: VertexWpos = dict()
+        for vertex in vertices:
             channel.set(vertex.index)
             match_pos(probe_loc, vertex_loc)
 
-            vertices_info[vertex] = Vector3(probe_loc.position.get())
+            vertex_wpos[vertex] = Vector3(probe_loc.position.get())
+        prints('Building vertex world positions completed.')
 
         remove_if_exist(vertex_loc, children=True)
         remove_if_exist(probe_loc, children=True)
         ComplexMesh.remove_constraint(constraint)
+        prints('Temporary vertex_loc, probe_loc, constraints removed.')
 
-        return vertices_info
+        fn_out()
+        return vertex_wpos
 
     @staticmethod
     def add_vertex_constraint(locator: Item, mesh: Mesh) -> Item:
@@ -352,8 +356,9 @@ class ComplexMesh:
     def remove_constraint(constraint: Item):
         remove_if_exist(constraint, children=True)
 
+    @execution_time
     def process_complex_polygons(self):
-        # fn_in()
+        fn_in()
 
         while self.complex_polygons:
             # prints(self.complex_polygons, label='complex_polygons')
@@ -384,16 +389,11 @@ class ComplexMesh:
             remove_if_exist(tmp_loc, children=True)
 
             self.update_complex_polygons()
-            # fn_out()
+
+        fn_out()
 
     def slice_polygon(self, polygon: MeshPolygon, vertex_pair: VertexPair):
-        # fn_in()
-
         mesh = ComplexMesh.get_containing_mesh(polygon)
-
-        # prints(mesh)
-        # prints(polygon)
-        # prints(vertex_pair)
 
         set_selection_mode(ITEM_SEL)
         mesh.select(replace=True)
@@ -406,19 +406,16 @@ class ComplexMesh:
         drop_selection(VERTEX_SEL)
         select_vertices(vertex_pair)
 
-        # h3dd.exit()
-
         lx.eval('poly.split')
 
-        # fn_out()
-
-    # @execution_time
+    @execution_time
     def get_matched_vertex(
             self,
             polygon: MeshPolygon,
             shadow_vertex: MeshVertex,
             ) -> MeshVertex:
 
+        fn_in()
         # to avoid KeyError bug
         _ = str(shadow_vertex)
 
@@ -432,9 +429,11 @@ class ComplexMesh:
             distance = polygon_vertex_pos.distanceBetweenPoints(shadow_vertex_pos)
 
             if distance <= DIST_THRESHOLD:
+                fn_out()
                 return polygon_vertex
 
         error_message = 'No matched vertex found.'
+        fn_out()
         raise ValueError(error_message)
 
     @staticmethod
